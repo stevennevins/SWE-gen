@@ -113,8 +113,10 @@ WORKDIR /app/src
 RUN git reset --hard
 
 # Apply bug.patch to revert to buggy state (BASE)
+# Use `git apply` so .gitattributes-driven CRLF normalization is handled correctly
+# (GNU `patch` fails on files checked out with CRLF, e.g. CHANGELOG.md in many repos).
 COPY bug.patch /tmp/bug.patch
-RUN patch -p1 < /tmp/bug.patch && rm /tmp/bug.patch
+RUN git apply --ignore-whitespace /tmp/bug.patch && rm /tmp/bug.patch
 
 # TODO: Rebuild after applying bug.patch if needed
 # For compiled languages (TypeScript, Rust, Go, Java), you MUST rebuild after patching

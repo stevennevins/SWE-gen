@@ -261,7 +261,7 @@ def analyze(
     verdict_model: str = typer.Option(
         VERDICT_MODEL,
         "--verdict-model",
-        help="OpenAI model for verdict synthesis",
+        help="Model for verdict synthesis",
         show_default=True,
     ),
 ) -> None:

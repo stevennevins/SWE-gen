@@ -83,7 +83,7 @@ def _classify_failure(stderr: str) -> tuple[str, str]:
     - validation_failed: Harbor validation failed
     - already_exists: Task already exists
     - rate_limit: GitHub API rate limit
-    - quota_exceeded: OpenAI quota exceeded
+    - quota_exceeded: Anthropic quota exceeded
     - timeout: Command timeout
     - git_error: Git checkout/commit errors
     - other: Unknown/other errors
@@ -102,7 +102,7 @@ def _classify_failure(stderr: str) -> tuple[str, str]:
     if "rate limit exceeded" in lowered and "github" in lowered:
         return "rate_limit", "GitHub API rate limit exceeded (set GITHUB_TOKEN)"
     if "insufficient_quota" in lowered or "exceeded your current quota" in lowered:
-        return "quota_exceeded", "OpenAI API quota exceeded (check billing)"
+        return "quota_exceeded", "Anthropic API quota exceeded (check billing)"
     if "timed out" in lowered or "timeout" in lowered:
         return "timeout", "Command timed out"
     if "cannot checkout commit" in lowered or "force-pushed or deleted" in lowered:

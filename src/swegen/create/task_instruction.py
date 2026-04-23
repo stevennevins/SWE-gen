@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 
-from openai import OpenAI
+import anthropic
+from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient, ResultMessage
 
 from .utils import CombinedPRTaskEvaluation
 
@@ -13,9 +15,9 @@ MAX_PR_BODY_LENGTH = 2500
 MAX_TEST_FILE_LENGTH = 3000  # Max chars per test file
 MAX_TOTAL_TEST_LENGTH = 10000  # Max total chars for all test files
 MIN_INSTRUCTION_LENGTH = 100
-OPENAI_API_TIMEOUT = 90.0
-MAX_COMPLETION_TOKENS = 4096
-MODEL_NAME = "gpt-5.2"
+API_TIMEOUT = 90.0
+MAX_TOKENS = 4096
+MODEL_NAME = "claude-sonnet-4-6"
 DEBUG_REASON_TRUNCATE_LENGTH = 100
 
 COMBINED_SYSTEM_PROMPT = """You are evaluating GitHub pull requests and converting substantial ones into SWE-bench tasks.
@@ -135,8 +137,8 @@ If task name is NOT requested, set task_name to null.
 """
 
 
-def _sanitize_for_openai(text: str | None) -> str:
-    """Sanitize text for OpenAI API calls by replacing problematic Unicode characters.
+def _sanitize_text(text: str | None) -> str:
+    """Sanitize text for API calls by replacing problematic Unicode characters.
     
     HTTP headers must be ASCII-only. This function replaces Unicode LINE SEPARATOR
     (U+2028) and PARAGRAPH SEPARATOR (U+2029) which can leak into headers and cause
@@ -304,6 +306,63 @@ def _format_user_prompt(
     )
 
 
+async def _run_sdk_evaluation(
+    system_prompt: str,
+    user_prompt: str,
+    model: str,
+) -> CombinedPRTaskEvaluation:
+    """Evaluate PR via Claude Agent SDK (OAuth token path)."""
+    options = ClaudeAgentOptions(
+        permission_mode="bypassPermissions",
+        model=model,
+        system_prompt=system_prompt,
+        output_format={
+            "type": "json_schema",
+            "schema": CombinedPRTaskEvaluation.model_json_schema(),
+        },
+    )
+    structured_output = None
+    async with asyncio.timeout(API_TIMEOUT):
+        async with ClaudeSDKClient(options=options) as client:
+            await client.query(user_prompt)
+            async for message in client.receive_response():
+                if isinstance(message, ResultMessage):
+                    structured_output = message.structured_output
+    if structured_output is None:
+        raise RuntimeError("SDK returned no structured output")
+    data = structured_output
+    if isinstance(data, dict):
+        if "structured_output" in data and isinstance(data["structured_output"], dict):
+            data = data["structured_output"]
+        if "result" in data and isinstance(data["result"], dict):
+            data = data["result"]
+    return CombinedPRTaskEvaluation.model_validate(data)
+
+
+def _run_api_evaluation(
+    system_prompt: str,
+    user_prompt: str,
+    model: str,
+    api_key: str,
+) -> CombinedPRTaskEvaluation:
+    """Evaluate PR via Anthropic SDK (API key path)."""
+    client = anthropic.Anthropic(api_key=api_key, timeout=API_TIMEOUT)
+    response = client.messages.create(
+        model=model,
+        max_tokens=MAX_TOKENS,
+        system=system_prompt,
+        messages=[{"role": "user", "content": user_prompt}],
+        tools=[{
+            "name": "evaluate_pr",
+            "description": "Evaluate PR substantiality and generate task",
+            "input_schema": CombinedPRTaskEvaluation.model_json_schema(),
+        }],
+        tool_choice={"type": "tool", "name": "evaluate_pr"},
+    )
+    tool_block = next(b for b in response.content if b.type == "tool_use")
+    return CombinedPRTaskEvaluation.model_validate(tool_block.input)
+
+
 def evaluate_and_generate_task(
     metadata: dict,
     files: list[dict],
@@ -317,14 +376,15 @@ def evaluate_and_generate_task(
 ) -> CombinedPRTaskEvaluation:
     """Evaluate PR substantiality and generate task description in one LLM call.
 
-    Uses OpenAI's structured outputs with the parse() method for type-safe responses.
+    Uses the Claude Agent SDK when CLAUDE_CODE_OAUTH_TOKEN is set, otherwise
+    falls back to the Anthropic SDK with ANTHROPIC_API_KEY.
 
     Args:
         metadata: PR metadata dict
         files: List of changed files
         repo: Repository name
-        model: OpenAI model to use
-        api_key: Optional OpenAI API key
+        model: Claude model to use
+        api_key: Optional Anthropic API key (overrides ANTHROPIC_API_KEY env var)
         linked_issues: Optional list of linked issue dicts (with 'title', 'body', 'number')
         force_generate_instruction: If True, always generate an instruction even if PR seems trivial
         test_contents: Optional dict mapping test file paths to their contents
@@ -334,19 +394,20 @@ def evaluate_and_generate_task(
         CombinedPRTaskEvaluation with evaluation and task details
 
     Raises:
-        RuntimeError: If API key is missing or LLM call fails
+        RuntimeError: If auth is missing or LLM call fails
     """
     logger = logging.getLogger("swegen")
 
-    # Check API key
-    if not (api_key or os.getenv("OPENAI_API_KEY")):
-        raise RuntimeError("OPENAI_API_KEY not set")
+    oauth = os.getenv("CLAUDE_CODE_OAUTH_TOKEN")
+    resolved_api_key = api_key or os.getenv("ANTHROPIC_API_KEY")
+    if not (oauth or resolved_api_key):
+        raise RuntimeError("CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY not set")
 
     # Prepare prompt data
     # NOTE: We intentionally do NOT pass diff/commits to avoid leaking the solution
     # Sanitize all inputs to remove problematic Unicode characters before processing
-    pr_title = _sanitize_for_openai(metadata.get("title", ""))
-    pr_body = _sanitize_for_openai(metadata.get("body", ""))
+    pr_title = _sanitize_text(metadata.get("title", ""))
+    pr_body = _sanitize_text(metadata.get("body", ""))
     changed_files = [f.get("filename", "") for f in files]
     
     # Sanitize linked issues if present
@@ -355,22 +416,22 @@ def evaluate_and_generate_task(
         sanitized_linked_issues = []
         for issue in linked_issues:
             sanitized_issue = issue.copy()
-            sanitized_issue["title"] = _sanitize_for_openai(issue.get("title", ""))
-            sanitized_issue["body"] = _sanitize_for_openai(issue.get("body", ""))
+            sanitized_issue["title"] = _sanitize_text(issue.get("title", ""))
+            sanitized_issue["body"] = _sanitize_text(issue.get("body", ""))
             sanitized_linked_issues.append(sanitized_issue)
     
     # Sanitize test contents if present
     sanitized_test_contents = None
     if test_contents:
         sanitized_test_contents = {
-            path: _sanitize_for_openai(content) 
+            path: _sanitize_text(content) 
             for path, content in test_contents.items()
         }
 
     user_prompt = _format_user_prompt(
         pr_title,
         pr_body,
-        _sanitize_for_openai(repo),  # Sanitize repo name as well
+        _sanitize_text(repo),  # Sanitize repo name as well
         changed_files,
         linked_issues=sanitized_linked_issues,
         force_generate_instruction=force_generate_instruction,
@@ -378,32 +439,13 @@ def evaluate_and_generate_task(
         generate_task_name=generate_task_name,
     )
 
-    client = OpenAI(
-        api_key=api_key or os.getenv("OPENAI_API_KEY"),
-        timeout=OPENAI_API_TIMEOUT,  # Longer timeout for reasoning models
-    )
-
     try:
-        # Sanitize prompts to remove Unicode characters that break HTTP headers
-        # (U+2028 LINE SEPARATOR and U+2029 PARAGRAPH SEPARATOR)
-        sanitized_system_prompt = _sanitize_for_openai(COMBINED_SYSTEM_PROMPT)
-        sanitized_user_prompt = _sanitize_for_openai(user_prompt)
-        
-        # Use structured outputs with parse() method - type-safe!
-        completion = client.beta.chat.completions.parse(
-            model=model,
-            messages=[
-                {"role": "system", "content": sanitized_system_prompt},
-                {"role": "user", "content": sanitized_user_prompt},
-            ],
-            response_format=CombinedPRTaskEvaluation,
-            max_completion_tokens=MAX_COMPLETION_TOKENS,
-            # reasoning_effort="low", # TODO: reasoning level?
-        )
-
-        result = completion.choices[0].message.parsed
-        if result is None:
-            raise RuntimeError("LLM returned no parsed result")
+        sanitized_system_prompt = _sanitize_text(COMBINED_SYSTEM_PROMPT)
+        sanitized_user_prompt = _sanitize_text(user_prompt)
+        if oauth:
+            result = asyncio.run(_run_sdk_evaluation(sanitized_system_prompt, sanitized_user_prompt, model))
+        else:
+            result = _run_api_evaluation(sanitized_system_prompt, sanitized_user_prompt, model, resolved_api_key)
 
         logger.debug(
             f"Combined evaluation: is_substantial={result.is_substantial}, reason={result.reason[:DEBUG_REASON_TRUNCATE_LENGTH]}..."

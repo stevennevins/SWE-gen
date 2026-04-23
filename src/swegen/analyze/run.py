@@ -123,7 +123,7 @@ class AnalyzeArgs:
     skip_baseline: bool = False  # Skip baseline validation (nop/oracle)
     skip_classify: bool = False  # Skip Claude Code classification
     analysis_model: str = "claude-sonnet-4-5"  # Model for Claude Code classification
-    verdict_model: str = VERDICT_MODEL  # OpenAI model for verdict synthesis
+    verdict_model: str = VERDICT_MODEL  # Model for verdict synthesis
     environment: str = "docker"  # Environment type (docker|daytona|e2b|modal|runloop|gke)
     verbose: bool = False
     timeout_multiplier: float = 1.0

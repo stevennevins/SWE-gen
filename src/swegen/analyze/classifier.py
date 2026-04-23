@@ -10,8 +10,8 @@ from claude_agent_sdk import (
     ClaudeSDKClient,
     ResultMessage,
 )
+import anthropic
 from harbor.models.trial.result import TrialResult
-from openai import OpenAI
 from rich.console import Console
 
 from swegen.create.claude_code_utils import Colors, print_sdk_message
@@ -27,8 +27,8 @@ from .models import (
 )
 
 
-# OpenAI verdict synthesis constants
-VERDICT_MODEL = "gpt-5.2"
+# Anthropic verdict synthesis constants
+VERDICT_MODEL = "claude-sonnet-4-6"
 VERDICT_TIMEOUT = 120.0
 VERDICT_MAX_TOKENS = 4096
 
@@ -417,135 +417,50 @@ class TrialClassifier:
         return asyncio.run(self.classify_trials(trial_dirs, task_dir, console))
 
 
-def _compute_task_verdict_openai(
-    classifications: list[TrialClassification],
-    baseline: BaselineValidation | None = None,
-    quality_check_passed: bool = True,
-    model: str = VERDICT_MODEL,
-    console: "Console | None" = None,
-    verbose: bool = False,
-    api_key: str | None = None,
-    timeout: float | None = None,
-) -> TaskVerdict:
-    """Compute task verdict using OpenAI to synthesize trial analyses.
-    
-    Uses OpenAI's structured outputs for fast, reliable verdict synthesis.
-    This is much simpler and faster than Claude Code since no file access is needed.
-    
-    Args:
-        classifications: List of individual trial classifications
-        baseline: Optional baseline validation results
-        quality_check_passed: Whether static quality check passed
-        model: OpenAI model to use (default: gpt-5.2)
-        console: Optional console for progress output
-        verbose: If True, print progress messages
-        api_key: Optional OpenAI API key (defaults to OPENAI_API_KEY env var)
-        timeout: Optional OpenAI client timeout override (seconds)
-        
-    Returns:
-        TaskVerdict with LLM-synthesized analysis
-        
-    Raises:
-        RuntimeError: If OPENAI_API_KEY is not set or LLM call fails
-    """
-    if not classifications:
-        return TaskVerdict(
-            is_good=False,
-            confidence="low",
-            primary_issue="No trials to analyze",
-            recommendations=["Run agent trials first"],
-        )
-    
-    # Check API key
-    if not (api_key or os.getenv("OPENAI_API_KEY")):
-        raise RuntimeError("OPENAI_API_KEY not set for verdict synthesis")
-    
-    # Format baseline summary
-    if baseline:
-        if baseline.is_valid:
-            baseline_summary = "✓ Passed (nop failed as expected, oracle passed as expected)"
-        else:
-            baseline_summary = "✗ FAILED:\n" + "\n".join(f"  - {issue}" for issue in baseline.issues)
-    else:
-        baseline_summary = "Not run"
-    
-    # Format quality check summary
-    quality_check_summary = "✓ Passed" if quality_check_passed else "✗ Failed"
-    
-    # Format trial classifications
-    trial_lines = []
-    for i, c in enumerate(classifications, 1):
-        trial_lines.append(f"""Trial {i}: {c.trial_name}
-  Classification: {c.classification.value}
-  Subtype: {c.subtype}
-  Reward: {c.reward}
-  Evidence: {c.evidence}
-  Root Cause: {c.root_cause}
-  Recommendation: {c.recommendation}
-""")
-    trial_classifications = "\n".join(trial_lines)
-    
-    # Build prompt
-    prompt = _VERDICT_PROMPT.format(
-        num_trials=len(classifications),
-        baseline_summary=baseline_summary,
-        quality_check_summary=quality_check_summary,
-        trial_classifications=trial_classifications,
+async def _run_sdk_verdict(prompt: str, model: str, timeout: float) -> TaskVerdictModel:
+    """Synthesize verdict via Claude Agent SDK (OAuth token path)."""
+    options = ClaudeAgentOptions(
+        permission_mode="bypassPermissions",
+        model=model,
+        output_format={
+            "type": "json_schema",
+            "schema": TaskVerdictModel.model_json_schema(),
+        },
     )
-    
-    if console:
-        console.print("  [dim]Synthesizing verdict with OpenAI...[/dim]")
-    
-    if verbose:
-        print(f"\n{Colors.YELLOW}[Verdict] Synthesizing task verdict with {model}...{Colors.RESET}", flush=True)
-    
-    # Create OpenAI client and make structured output call
-    client = OpenAI(
-        api_key=api_key or os.getenv("OPENAI_API_KEY"),
-        timeout=timeout or VERDICT_TIMEOUT,
+    structured_output = None
+    async with asyncio.timeout(timeout):
+        async with ClaudeSDKClient(options=options) as client:
+            await client.query(prompt)
+            async for message in client.receive_response():
+                if isinstance(message, ResultMessage):
+                    structured_output = message.structured_output
+    if structured_output is None:
+        raise RuntimeError("SDK returned no structured output")
+    data = structured_output
+    if isinstance(data, dict):
+        if "structured_output" in data and isinstance(data["structured_output"], dict):
+            data = data["structured_output"]
+        if "result" in data and isinstance(data["result"], dict):
+            data = data["result"]
+    return TaskVerdictModel.model_validate(data)
+
+
+def _run_api_verdict(prompt: str, model: str, timeout: float, api_key: str) -> TaskVerdictModel:
+    """Synthesize verdict via Anthropic SDK (API key path)."""
+    client = anthropic.Anthropic(api_key=api_key, timeout=timeout)
+    response = client.messages.create(
+        model=model,
+        max_tokens=VERDICT_MAX_TOKENS,
+        messages=[{"role": "user", "content": prompt}],
+        tools=[{
+            "name": "synthesize_verdict",
+            "description": "Synthesize task verdict from trial analyses",
+            "input_schema": TaskVerdictModel.model_json_schema(),
+        }],
+        tool_choice={"type": "tool", "name": "synthesize_verdict"},
     )
-    
-    try:
-        completion = client.beta.chat.completions.parse(
-            model=model,
-            messages=[
-                {"role": "user", "content": prompt},
-            ],
-            response_format=TaskVerdictModel,
-            max_completion_tokens=VERDICT_MAX_TOKENS,
-        )
-        
-        verdict_model = completion.choices[0].message.parsed
-        if verdict_model is None:
-            raise RuntimeError("OpenAI returned no parsed result for verdict synthesis")
-        
-        if verbose:
-            print(f"{Colors.GREEN}[Verdict] Verdict synthesis complete{Colors.RESET}\n", flush=True)
-        
-    except Exception as exc:
-        exc_type = type(exc).__name__
-        if verbose:
-            print(f"{Colors.RED}[Verdict] Failed ({exc_type}): {exc}{Colors.RESET}\n", flush=True)
-        raise RuntimeError(f"Verdict synthesis failed: {exc}") from exc
-    
-    # Build TaskVerdict from LLM response
-    task_problem_count = sum(1 for c in classifications if c.is_task_problem)
-    agent_problem_count = sum(1 for c in classifications if c.classification == Classification.GOOD_FAILURE)
-    success_count = sum(1 for c in classifications if c.classification in (Classification.GOOD_SUCCESS, Classification.BAD_SUCCESS))
-    harness_error_count = sum(1 for c in classifications if c.classification == Classification.HARNESS_ERROR)
-    
-    return TaskVerdict(
-        is_good=verdict_model.is_good,
-        confidence=verdict_model.confidence,
-        primary_issue=verdict_model.primary_issue,
-        recommendations=verdict_model.recommendations,
-        task_problem_count=task_problem_count,
-        agent_problem_count=agent_problem_count,
-        success_count=success_count,
-        harness_error_count=harness_error_count,
-        classifications=classifications,
-        baseline=baseline,
-    )
+    tool_block = next(b for b in response.content if b.type == "tool_use")
+    return TaskVerdictModel.model_validate(tool_block.input)
 
 
 def compute_task_verdict(
@@ -559,35 +474,107 @@ def compute_task_verdict(
     timeout: float | None = None,
 ) -> TaskVerdict:
     """Compute overall task verdict from trial classifications using LLM synthesis.
-    
-    Uses OpenAI to intelligently synthesize individual trial analyses into a final verdict.
-    Performs pattern recognition, root cause analysis, and generates actionable recommendations.
-    
+
+    Uses the Claude Agent SDK when CLAUDE_CODE_OAUTH_TOKEN is set, otherwise
+    falls back to the Anthropic SDK with ANTHROPIC_API_KEY.
+
     Args:
         classifications: List of trial classifications
         baseline: Optional baseline validation results
         quality_check_passed: Whether static quality check passed
-        model: OpenAI model name (default: gpt-5.2)
+        model: Claude model name (default: claude-sonnet-4-6)
         console: Optional console for progress output
         verbose: If True, print progress messages
-        api_key: Optional OpenAI API key (defaults to OPENAI_API_KEY env var)
-        timeout: Optional OpenAI client timeout override (seconds)
-        
+        api_key: Optional Anthropic API key (overrides ANTHROPIC_API_KEY env var)
+        timeout: Optional timeout override in seconds
+
     Returns:
         TaskVerdict with is_good, confidence, and recommendations
-        
+
     Raises:
-        RuntimeError: If OPENAI_API_KEY is not set
+        RuntimeError: If no auth is set or synthesis fails
     """
-    return _compute_task_verdict_openai(
-        classifications,
-        baseline,
-        quality_check_passed,
-        model,
-        console,
-        verbose,
-        api_key,
-        timeout,
+    if not classifications:
+        return TaskVerdict(
+            is_good=False,
+            confidence="low",
+            primary_issue="No trials to analyze",
+            recommendations=["Run agent trials first"],
+        )
+
+    oauth = os.getenv("CLAUDE_CODE_OAUTH_TOKEN")
+    resolved_api_key = api_key or os.getenv("ANTHROPIC_API_KEY")
+    if not (oauth or resolved_api_key):
+        raise RuntimeError("CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY not set for verdict synthesis")
+
+    # Format baseline summary
+    if baseline:
+        if baseline.is_valid:
+            baseline_summary = "✓ Passed (nop failed as expected, oracle passed as expected)"
+        else:
+            baseline_summary = "✗ FAILED:\n" + "\n".join(f"  - {issue}" for issue in baseline.issues)
+    else:
+        baseline_summary = "Not run"
+
+    quality_check_summary = "✓ Passed" if quality_check_passed else "✗ Failed"
+
+    trial_lines = []
+    for i, c in enumerate(classifications, 1):
+        trial_lines.append(f"""Trial {i}: {c.trial_name}
+  Classification: {c.classification.value}
+  Subtype: {c.subtype}
+  Reward: {c.reward}
+  Evidence: {c.evidence}
+  Root Cause: {c.root_cause}
+  Recommendation: {c.recommendation}
+""")
+    trial_classifications = "\n".join(trial_lines)
+
+    prompt = _VERDICT_PROMPT.format(
+        num_trials=len(classifications),
+        baseline_summary=baseline_summary,
+        quality_check_summary=quality_check_summary,
+        trial_classifications=trial_classifications,
+    )
+
+    if console:
+        console.print("  [dim]Synthesizing verdict...[/dim]")
+
+    if verbose:
+        print(f"\n{Colors.YELLOW}[Verdict] Synthesizing task verdict with {model}...{Colors.RESET}", flush=True)
+
+    try:
+        t = timeout or VERDICT_TIMEOUT
+        if oauth:
+            verdict_model = asyncio.run(_run_sdk_verdict(prompt, model, t))
+        else:
+            verdict_model = _run_api_verdict(prompt, model, t, resolved_api_key)
+
+        if verbose:
+            print(f"{Colors.GREEN}[Verdict] Verdict synthesis complete{Colors.RESET}\n", flush=True)
+
+    except Exception as exc:
+        exc_type = type(exc).__name__
+        if verbose:
+            print(f"{Colors.RED}[Verdict] Failed ({exc_type}): {exc}{Colors.RESET}\n", flush=True)
+        raise RuntimeError(f"Verdict synthesis failed: {exc}") from exc
+
+    task_problem_count = sum(1 for c in classifications if c.is_task_problem)
+    agent_problem_count = sum(1 for c in classifications if c.classification == Classification.GOOD_FAILURE)
+    success_count = sum(1 for c in classifications if c.classification in (Classification.GOOD_SUCCESS, Classification.BAD_SUCCESS))
+    harness_error_count = sum(1 for c in classifications if c.classification == Classification.HARNESS_ERROR)
+
+    return TaskVerdict(
+        is_good=verdict_model.is_good,
+        confidence=verdict_model.confidence,
+        primary_issue=verdict_model.primary_issue,
+        recommendations=verdict_model.recommendations,
+        task_problem_count=task_problem_count,
+        agent_problem_count=agent_problem_count,
+        success_count=success_count,
+        harness_error_count=harness_error_count,
+        classifications=classifications,
+        baseline=baseline,
     )
 
 def classify_baseline_result(

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -553,9 +554,9 @@ After installing dependencies AND after applying bug.patch, you may need to buil
 RUN npm run build
 # Or if no build script: RUN npx tsc
 
-# Apply bug.patch
+# Apply bug.patch (git apply handles CRLF via .gitattributes; plain `patch` breaks on CHANGELOG.md)
 COPY bug.patch /tmp/bug.patch
-RUN patch -p1 < /tmp/bug.patch && rm /tmp/bug.patch
+RUN git apply --ignore-whitespace /tmp/bug.patch && rm /tmp/bug.patch
 
 # MUST rebuild after patching TypeScript source!
 RUN npm run build
@@ -863,7 +864,7 @@ async def _run_claude_code_session_async(
             model="sonnet",  # Use Sonnet model
             hooks={
                 "PreToolUse": [HookMatcher(matcher="Bash", hooks=[log_harbor_runs])]
-            } if verbose else {},
+            },
         )
 
         # Run with timeout
@@ -893,14 +894,14 @@ async def _run_claude_code_session_async(
             logger.warning("Claude Code session timed out after %ds", timeout)
             if verbose:
                 print(f"\n[SDK] Timed out after {timeout}s", flush=True)
-            return _check_validation_state(jobs_dir, task_id, logger, timed_out=True)
+            return _check_validation_state(jobs_dir, task_id, logger, harbor_runs=harbor_runs, timed_out=True)
 
         if verbose:
             print("-" * 60, flush=True)
             print("[SDK] Session complete", flush=True)
 
         # Check final state from job files
-        return _check_validation_state(jobs_dir, task_id, logger)
+        return _check_validation_state(jobs_dir, task_id, logger, harbor_runs=harbor_runs)
 
     except Exception as e:
         logger.error("Claude Code session failed: %s", e)
@@ -912,14 +913,39 @@ async def _run_claude_code_session_async(
         )
 
 
+_JOBS_DIR_RE = re.compile(r"--jobs-dir\s+(\S+)")
+
+
+def _extract_agent_job_dirs(harbor_runs: list[str]) -> tuple[list[Path], list[Path]]:
+    """Parse --jobs-dir paths from logged `harbor run` commands, split by agent.
+
+    The agent sometimes redirects --jobs-dir to a different location (e.g. /tmp
+    on macOS Docker Desktop for file-sharing reasons). Capturing the actual paths
+    ensures validation can still find result.json regardless of where it landed.
+    """
+    nop_dirs: list[Path] = []
+    oracle_dirs: list[Path] = []
+    for cmd in harbor_runs:
+        m = _JOBS_DIR_RE.search(cmd)
+        if not m:
+            continue
+        job_path = Path(m.group(1))
+        if "--agent nop" in cmd:
+            nop_dirs.append(job_path)
+        elif "--agent oracle" in cmd:
+            oracle_dirs.append(job_path)
+    return nop_dirs, oracle_dirs
+
+
 def _check_validation_state(
     jobs_dir: Path,
     task_id: str,
     logger: logging.Logger,
+    harbor_runs: list[str] | None = None,
     timed_out: bool = False,
 ) -> ClaudeCodeResult:
     """Check validation state from harbor job results."""
-    nop_passed, oracle_passed = _check_job_results(jobs_dir, task_id)
+    nop_passed, oracle_passed = _check_job_results(jobs_dir, task_id, harbor_runs)
     success = nop_passed and oracle_passed
 
     error_message = None
@@ -941,48 +967,61 @@ def _check_validation_state(
     )
 
 
-def _check_job_results(jobs_dir: Path, task_id: str) -> tuple[bool, bool]:
+_FALLBACK_JOBS_DIRS = [Path("/tmp/harbor-jobs")]
+
+
+def _check_job_results(
+    jobs_dir: Path,
+    task_id: str,
+    harbor_runs: list[str] | None = None,
+) -> tuple[bool, bool]:
     """Check the actual job results to determine validation state.
 
     Looks for job directories matching:
     - {task_id}-nop-N (where N is 1, 2, 3, etc.)
     - {task_id}-oracle-N
 
+    Searches the configured `jobs_dir`, known fallback locations agents
+    commonly redirect to (e.g. /tmp/harbor-jobs on macOS Docker Desktop),
+    and any --jobs-dir paths captured from the agent's harbor commands.
+
     Finds the most recent result.json by modification time.
     """
-    nop_passed = False
-    oracle_passed = False
+    nop_candidates: list[Path] = []
+    oracle_candidates: list[Path] = []
 
-    if not jobs_dir.exists():
-        return nop_passed, oracle_passed
+    search_roots = [jobs_dir, *_FALLBACK_JOBS_DIRS]
+    for root in search_roots:
+        if not root.exists():
+            continue
+        nop_candidates.extend(d for d in root.glob(f"{task_id}-nop-*") if d.is_dir())
+        oracle_candidates.extend(d for d in root.glob(f"{task_id}-oracle-*") if d.is_dir())
 
-    def find_most_recent_result(pattern: str) -> Path | None:
-        """Find most recent result.json matching pattern."""
-        best_path = None
+    if harbor_runs:
+        agent_nop, agent_oracle = _extract_agent_job_dirs(harbor_runs)
+        nop_candidates.extend(d for d in agent_nop if d.exists())
+        oracle_candidates.extend(d for d in agent_oracle if d.exists())
+
+    def find_most_recent_result(dirs: list[Path]) -> Path | None:
+        best_path: Path | None = None
         best_mtime = 0.0
-
-        for job_dir in jobs_dir.glob(pattern):
-            if not job_dir.is_dir():
-                continue
-            # Find result.json (Harbor creates a timestamped subdir inside --jobs-dir)
-            for result_file in job_dir.rglob("result.json"):
+        for d in dirs:
+            for result_file in d.rglob("result.json"):
                 mtime = result_file.stat().st_mtime
                 if mtime > best_mtime:
                     best_mtime = mtime
                     best_path = result_file
-
         return best_path
 
-    # Find most recent NOP result
-    nop_result_path = find_most_recent_result(f"{task_id}-nop-*")
-    if nop_result_path:
-        reward = parse_harbor_outcome(nop_result_path).reward
-        nop_passed = reward == 0
+    nop_passed = False
+    oracle_passed = False
 
-    # Find most recent Oracle result
-    oracle_result_path = find_most_recent_result(f"{task_id}-oracle-*")
+    nop_result_path = find_most_recent_result(nop_candidates)
+    if nop_result_path:
+        nop_passed = parse_harbor_outcome(nop_result_path).reward == 0
+
+    oracle_result_path = find_most_recent_result(oracle_candidates)
     if oracle_result_path:
-        reward = parse_harbor_outcome(oracle_result_path).reward
-        oracle_passed = reward == 1
+        oracle_passed = parse_harbor_outcome(oracle_result_path).reward == 1
 
     return nop_passed, oracle_passed

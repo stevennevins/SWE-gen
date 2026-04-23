@@ -33,7 +33,7 @@ class StreamState:
         validation_failed_prs: set[int] = None  # Failed Harbor validation
         already_exists_prs: set[int] = None  # Task already exists
         rate_limit_prs: set[int] = None  # GitHub API rate limit
-        quota_exceeded_prs: set[int] = None  # OpenAI quota exceeded
+        quota_exceeded_prs: set[int] = None  # Anthropic quota exceeded
         timeout_prs: set[int] = None  # Command timeouts
         git_error_prs: set[int] = None  # Git checkout/commit errors
         other_failed_prs: dict[int, str] = None  # PR# -> error message
